@@ -14,7 +14,7 @@ camera -> detector.py -> tracker.py -> memory.py -> main.py (OpenCV window)
 |---------------|------|
 | `detector.py` | `Detector` interface: BGR frame -> `Detections` (xyxy boxes, scores, class ids, names). `UltralyticsDetector` runs ultralytics (dev only); `OnnxDetector` runs an ONNX export with onnxruntime; `DpuDetector` runs a Vitis AI `.xmodel` on the KV260 DPU. The last two share NumPy letterbox, decoding and NMS (`decode_predictions`). |
 | `tracker.py`  | `ByteTracker`: self-contained ByteTrack (Kalman filter + two-stage IoU matching with `lap`, after the MIT-licensed original), same settings as ultralytics' `bytetrack.yaml`. No ultralytics dependency. |
-| `memory.py`   | `ObjectMemory`: maps short-lived tracker IDs to stable object IDs. Lost objects are reconnected by Hungarian matching on position plus an H-S colour histogram (within `MAX_DISTANCE` px, `MAX_GAP` s, `MAX_COST`); a new object needs `CONFIRM_FRAMES` (5) consecutive frames. |
+| `memory.py`   | `ObjectMemory`: maps short-lived tracker IDs to stable object IDs. Lost objects (up to `MAX_GAP`, 120 s) are reconnected by Hungarian matching on position (within `MAX_DISTANCE`, 15% of the frame diagonal), optionally plus an H-S colour histogram (`--appearance`). Labels are a majority vote over the last 15 frames; look-alike classes (`CONFUSION_GROUPS`, e.g. cell phone / remote) count as one. A new object needs `CONFIRM_FRAMES` (5) consecutive frames. |
 | `camera.py`   | `CameraThread`: one capture thread per source; live cameras keep only the newest frame, video files deliver every frame. |
 | `stream.py`   | `MjpegServer`: serves the annotated view as MJPEG over HTTP (standard library only). |
 | `main.py`     | Wires it together (one tracker per camera, one shared `ObjectMemory`) and draws boxes plus the object-memory panel. |
@@ -41,7 +41,24 @@ python main.py --source 0 1       # two cameras, shown side by side
 ```
 
 Other flags: `--weights`, `--max-frames N`, `--no-display`, `--report-every SEC`,
-`--stream` / `--stream-port PORT` (MJPEG viewer, default port 8080).
+`--stream` / `--stream-port PORT` (MJPEG viewer, default port 8080),
+`--max-gap SEC` (how long a lost object keeps its ID, default 120),
+`--appearance` (also match by colour, to tell same-class objects apart; off by default).
+
+Webcams are opened as MJPEG 640x480 @ 30 fps (`camera.py`); the granted mode is printed.
+
+### Test clips and ID stability
+
+```bash
+python tools/record.py --out clips/table.mp4        # 60 s from camera 0, same camera mode
+python tools/id_stability.py clips/table.mp4 --expect 3 --sheet objects.png
+python tools/id_stability.py clips/table.mp4 --expect 3 --appearance
+python tools/id_stability.py clips/table.mp4 --repo ../old-checkout   # another revision
+```
+
+`id_stability.py` runs ONNX detector -> ByteTrack -> memory on every frame with
+video time, and reports objects created, ID changes, label flips,
+reconnections and pipeline FPS.
 
 With several cameras, object IDs come from one shared memory, but tracking and
 reconnection are per camera: the same object seen by two cameras gets two IDs.

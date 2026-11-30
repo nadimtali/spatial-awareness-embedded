@@ -12,6 +12,30 @@ import threading
 
 import cv2
 
+WEBCAM_FOURCC = "MJPG"  # compressed over USB: 640x480 @ 30 fps without bandwidth limits
+WEBCAM_SIZE = (640, 480)
+WEBCAM_FPS = 30
+
+
+def is_device(source):
+    """Camera index or /dev/video* path (not a file, URL or stream)."""
+    return isinstance(source, int) or str(source).startswith("/dev/video")
+
+
+def configure_webcam(cap, fourcc=WEBCAM_FOURCC, size=WEBCAM_SIZE, fps=WEBCAM_FPS):
+    """Request MJPEG at size/fps (FOURCC first: some drivers reset the format).
+
+    Returns what the driver actually granted: (fourcc, width, height, fps).
+    """
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, size[0])
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, size[1])
+    cap.set(cv2.CAP_PROP_FPS, fps)
+    code = int(cap.get(cv2.CAP_PROP_FOURCC))
+    granted = "".join(chr((code >> 8 * i) & 0xFF) for i in range(4))
+    return (granted, int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+            int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)), cap.get(cv2.CAP_PROP_FPS))
+
 
 def parse_source(text):
     """'0' -> camera index 0, anything else -> path/URL."""
@@ -25,6 +49,9 @@ class CameraThread(threading.Thread):
         self.cap = cv2.VideoCapture(source)
         if not self.cap.isOpened():
             raise SystemExit(f"Could not open source {source!r}")
+        if is_device(source):
+            fourcc, w, h, fps = configure_webcam(self.cap)
+            print(f"{name}: {fourcc} {w}x{h} @ {fps:g} fps", flush=True)
         self.live = not (isinstance(source, str) and os.path.isfile(source))
         self.dropped = 0  # live frames replaced before the pipeline took them
         self._queue = queue.Queue(maxsize=1)

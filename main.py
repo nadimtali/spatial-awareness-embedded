@@ -13,7 +13,7 @@ import numpy as np
 
 from camera import CameraThread, parse_source
 from detector import DpuDetector, OnnxDetector, UltralyticsDetector
-from memory import ObjectMemory
+from memory import MAX_GAP, ObjectMemory
 from tracker import ByteTracker
 
 WINDOW = "Spatial Awareness - Stable IDs"
@@ -118,6 +118,12 @@ def main():
     parser.add_argument("--stream", action="store_true",
                         help="serve the annotated view as MJPEG over HTTP")
     parser.add_argument("--stream-port", type=int, default=8080)
+    parser.add_argument("--appearance", action="store_true",
+                        help="also match lost objects by colour histogram (tells identical-"
+                             "class objects apart; off by default)")
+    parser.add_argument("--max-gap", type=float, default=MAX_GAP,
+                        help=f"seconds a lost object keeps its ID for reconnection "
+                             f"(default {MAX_GAP})")
     parser.add_argument("--report-every", type=float, default=5.0,
                         help="seconds between timing reports")
     args = parser.parse_args()
@@ -133,7 +139,7 @@ def main():
     cameras = [CameraThread(parse_source(s), name=f"cam{i}")
                for i, s in enumerate(args.source)]
     trackers = [ByteTracker() for _ in cameras]
-    memory = ObjectMemory()
+    memory = ObjectMemory(max_gap=args.max_gap, appearance=args.appearance)
 
     server = None
     if args.stream:
@@ -159,7 +165,7 @@ def main():
 
                 dets = detector.detect(frame)
                 t0 = time.perf_counter()
-                tracks = trackers[i].update(dets, frame)
+                tracks = trackers[i].update(dets, frame, now)
                 t1 = time.perf_counter()
                 detections = memory.update(tracks, now, camera=i, frame=frame)
                 t2 = time.perf_counter()

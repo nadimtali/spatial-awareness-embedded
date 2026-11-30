@@ -2,38 +2,60 @@
 
 ByteTrack IDs change when an object is lost for too long or re-detected. We
 keep our own object records and reconnect a new tracker ID to a recently lost
-object of the same label (within MAX_GAP seconds and MAX_DISTANCE pixels).
+object of a compatible label (within MAX_GAP seconds and MAX_DISTANCE).
+
+Labels: the detector's class flickers between look-alike classes (a phone is
+sometimes a "remote"). Each object keeps its last LABEL_HISTORY labels and
+shows the majority. Labels in one CONFUSION_GROUPS entry are compatible: a
+track keeps its object, and can reconnect to one, across such a flip.
 
 Reconnection is a global assignment, not greedy nearest-position matching:
-every unmatched track is compared with every recently lost object of the same
-label, using
+every unmatched track is compared with every recently lost object of a
+compatible label, using
 
-    cost = distance / MAX_DISTANCE + APPEARANCE_WEIGHT * bhattacharyya(hists)
+    cost = distance / max distance + APPEARANCE_WEIGHT * bhattacharyya(hists)
 
 where each object keeps a running-average H-S colour histogram of its box
 crop. The cost matrix is solved with lap (Hungarian / Jonker-Volgenant) and
 pairs costing more than MAX_COST stay unmatched. So two objects of the same
 class that swap places get their own IDs back when their colours differ.
 
+Appearance is optional and OFF by default (ObjectMemory(appearance=True),
+main.py --appearance): then no histograms are computed and the cost is the
+normalized distance alone. Stable IDs are the goal; telling identical objects
+apart is a bonus. MAX_GAP is long (120 s) so an object hidden for a while and
+put back near the same place keeps its ID.
+
+MAX_DISTANCE is a fraction of the frame diagonal, so the same setting works
+at 640x480 and 1920x1080.
+
 A track that matches no lost object becomes a NEW object only after it has
-been seen for CONFIRM_FRAMES consecutive frames with the same label; until then
-it is pending and not returned, so one-frame misclassifications do not turn
-into objects. A pending track can still reconnect to a lost object at any time.
+been seen for CONFIRM_FRAMES consecutive frames with compatible labels; until
+then it is pending and not returned, so one-frame misclassifications do not
+turn into objects. A pending track can still reconnect to a lost object.
 
 Several cameras can share one memory (one object-ID space). Each camera has its
 own tracker, so tracker IDs, visibility and reconnection are kept per camera:
 pixel positions from different cameras are not comparable.
 """
 
+from collections import Counter, deque
+
 import cv2
 import lap
 import numpy as np
 
-MAX_DISTANCE = 130        # Pixels; farther pairs are never reconnected
-MAX_GAP = 8               # Seconds an object may be lost and still reconnect
+MAX_DISTANCE = 0.15       # Fraction of the frame diagonal; farther pairs never reconnect
+DEFAULT_FRAME_SIZE = (640, 480)  # Used for the diagonal when update() gets no frame
+MAX_GAP = 120             # Seconds an object may be lost and still reconnect
 APPEARANCE_WEIGHT = 1.0   # Weight of the Bhattacharyya distance (0..1) in the cost
 MAX_COST = 1.0            # Reconnection pairs costing more than this are rejected
 CONFIRM_FRAMES = 5        # Consecutive frames before an unmatched track is a new object
+LABEL_HISTORY = 15        # Labels kept per object for the majority vote
+CONFUSION_GROUPS = (      # COCO classes the detector mixes up for one physical object
+    ("cell phone", "remote"),
+    ("cup", "wine glass", "bottle", "vase"),
+)
 HIST_ALPHA = 0.1          # Running-average weight of the newest histogram
 HIST_BINS = (16, 16)      # Hue, saturation bins
 _NO_MATCH = 1e6           # Cost of forbidden pairs (above any cost_limit)
@@ -69,31 +91,57 @@ def blend(old, new, alpha=HIST_ALPHA):
     return (1.0 - alpha) * old + alpha * new
 
 
+def majority(labels):
+    """Most frequent label; ties go to the most recent of the tied labels."""
+    counts = Counter(labels)
+    top = max(counts.values())
+    return next(label for label in reversed(labels) if counts[label] == top)
+
+
 class ObjectMemory:
     def __init__(self, max_distance=MAX_DISTANCE, max_gap=MAX_GAP,
                  appearance_weight=APPEARANCE_WEIGHT, max_cost=MAX_COST,
-                 confirm_frames=CONFIRM_FRAMES, hist_alpha=HIST_ALPHA):
-        self.max_distance = max_distance
+                 confirm_frames=CONFIRM_FRAMES, hist_alpha=HIST_ALPHA,
+                 label_history=LABEL_HISTORY, confusion_groups=CONFUSION_GROUPS,
+                 frame_size=DEFAULT_FRAME_SIZE, appearance=False):
+        self.max_distance = max_distance  # fraction of the frame diagonal
         self.max_gap = max_gap
+        self.appearance = appearance  # colour-histogram matching on/off
         self.appearance_weight = appearance_weight
         self.max_cost = max_cost
         self.confirm_frames = confirm_frames
         self.hist_alpha = hist_alpha
-        # object_id -> {label, position, last_seen, visible, camera, hist}
+        self.label_history = label_history
+        self._group = {label: min(g) for g in confusion_groups for label in g}
+        self.default_diagonal = float(np.hypot(*frame_size))
+        # object_id -> {label, labels, position, last_seen, visible, camera, hist}
         self.objects = {}
         self.tracker_to_object = {}  # (camera, tracker id) -> object_id
-        self.pending = {}            # (camera, tracker id) -> {label, frames, hist}
+        self.pending = {}            # (camera, tracker id) -> {group, labels, frames, hist}
         self.next_object_id = 1
+
+    def group(self, label):
+        """Confusion-group key of a label (the label itself if it has no group)."""
+        return self._group.get(label, label)
+
+    def compatible(self, a, b):
+        return self.group(a) == self.group(b)
 
     def update(self, tracks, now, camera=0, frame=None):
         """Assign a stable object ID to every confirmed track from `camera`.
 
-        `frame` is the BGR image the tracks come from; it feeds the colour
-        histograms. Without it, matching falls back to position only.
+        `frame` is the BGR image the tracks come from; it sets the frame
+        diagonal for MAX_DISTANCE (DEFAULT_FRAME_SIZE without it) and, with
+        appearance on, feeds the colour histograms.
 
-        Returns a list of dicts: track_id, label, box, position, object_id,
-        camera. Pending tracks (not yet confirmed as new objects) are left out.
+        Returns a list of dicts: track_id, label (the object's majority
+        label), box, position, object_id, camera. Pending tracks (not yet
+        confirmed as new objects) are left out.
         """
+        diagonal = (float(np.hypot(*frame.shape[:2])) if frame is not None
+                    else self.default_diagonal)
+        max_px = self.max_distance * diagonal
+
         # Mark this camera's objects missing until observed again
         for obj in self.objects.values():
             if obj["camera"] == camera:
@@ -108,10 +156,10 @@ class ObjectMemory:
                 "box": t.box,
                 "position": ((x1 + x2) // 2, (y1 + y2) // 2),
                 "camera": camera,
-                "hist": color_histogram(frame, t.box),
+                "hist": color_histogram(frame, t.box) if self.appearance else None,
             })
 
-        # First, preserve existing tracker mappings
+        # First, preserve existing tracker mappings (label flips within a group are fine)
         used_ids = set()
         unmatched = []
 
@@ -120,7 +168,7 @@ class ObjectMemory:
             obj_id = self.tracker_to_object.get(tid)
 
             if (obj_id in self.objects
-                    and self.objects[obj_id]["label"] == det["label"]
+                    and self.compatible(self.objects[obj_id]["label"], det["label"])
                     and obj_id not in used_ids):
                 det["object_id"] = obj_id
                 used_ids.add(obj_id)
@@ -128,15 +176,17 @@ class ObjectMemory:
                 self.tracker_to_object.pop(tid, None)
                 unmatched.append(det)
 
-        # Pending bookkeeping: count consecutive frames with the same label
+        # Pending bookkeeping: count consecutive frames with compatible labels
         seen = set()
         for det in unmatched:
             tid = (camera, det["track_id"])
             seen.add(tid)
             p = self.pending.get(tid)
-            if p is None or p["label"] != det["label"]:
-                p = self.pending[tid] = {"label": det["label"], "frames": 0, "hist": None}
+            if p is None or p["group"] != self.group(det["label"]):
+                p = self.pending[tid] = {"group": self.group(det["label"]), "labels": [],
+                                         "frames": 0, "hist": None}
             p["frames"] += 1
+            p["labels"].append(det["label"])
             p["hist"] = blend(p["hist"], det["hist"], self.hist_alpha)
         for tid in [k for k in self.pending if k[0] == camera and k not in seen]:
             del self.pending[tid]  # missed a frame (or got mapped): start over
@@ -145,7 +195,7 @@ class ObjectMemory:
         lost = [obj_id for obj_id, obj in self.objects.items()
                 if obj_id not in used_ids and obj["camera"] == camera
                 and now - obj["last_seen"] <= self.max_gap]
-        matches = self._match(unmatched, lost)
+        matches = self._match(unmatched, lost, max_px)
 
         for i, det in enumerate(unmatched):
             tid = (camera, det["track_id"])
@@ -159,16 +209,20 @@ class ObjectMemory:
             elif self.pending[tid]["frames"] >= self.confirm_frames:
                 obj_id = self.next_object_id
                 self.next_object_id += 1
-                self.objects[obj_id] = {"label": det["label"], "camera": camera,
-                                        "hist": self.pending[tid]["hist"]}
+                self.objects[obj_id] = {
+                    "label": det["label"], "camera": camera,
+                    "labels": deque(self.pending[tid]["labels"][:-1], maxlen=self.label_history),
+                    "hist": self.pending[tid]["hist"],
+                }
                 print(f"NEW OBJECT: #{obj_id}")
             else:
                 continue  # still pending
 
-            hist = self.pending.pop(tid)["hist"]
+            p = self.pending.pop(tid)
             if i in matches:
                 # Fold in what the track looked like while it was pending
-                det["hist"] = hist
+                det["hist"] = p["hist"]
+                self.objects[obj_id]["labels"].extend(p["labels"][:-1])
             else:
                 det["hist"] = None  # already the object's histogram
             self.tracker_to_object[tid] = obj_id
@@ -179,20 +233,22 @@ class ObjectMemory:
         confirmed = [det for det in detections if "object_id" in det]
         for det in confirmed:
             obj = self.objects[det["object_id"]]
+            obj["labels"].append(det["label"])
             obj.update({
-                "label": det["label"],
+                "label": majority(obj["labels"]),
                 "position": det["position"],
                 "last_seen": now,
                 "visible": True,
                 "camera": camera,
                 "hist": blend(obj.get("hist"), det.pop("hist"), self.hist_alpha),
             })
+            det["label"] = obj["label"]
         for det in detections:
             det.pop("hist", None)
 
         return confirmed
 
-    def _match(self, dets, lost):
+    def _match(self, dets, lost, max_px):
         """Hungarian matching of unmatched detections to lost object IDs.
 
         Returns {detection index: object_id} for pairs within max_cost.
@@ -204,13 +260,13 @@ class ObjectMemory:
         for i, det in enumerate(dets):
             for j, obj_id in enumerate(lost):
                 obj = self.objects[obj_id]
-                if obj["label"] != det["label"]:
+                if not self.compatible(obj["label"], det["label"]):
                     continue
                 dist = np.hypot(det["position"][0] - obj["position"][0],
                                 det["position"][1] - obj["position"][1])
-                if dist > self.max_distance:
+                if dist > max_px:
                     continue
-                c = dist / self.max_distance
+                c = dist / max_px
                 hist = self.pending.get((det["camera"], det["track_id"]), {}).get("hist")
                 if hist is not None and obj.get("hist") is not None:
                     c += self.appearance_weight * bhattacharyya(hist, obj["hist"])

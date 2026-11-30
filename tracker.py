@@ -7,7 +7,9 @@ Zhang. The Kalman filter is written here from the standard constant-velocity
 model on (cx, cy, aspect, h) with the noise weights used by ByteTrack.
 
 Settings match ultralytics' bytetrack.yaml (what the pipeline used before),
-including separate high/low/new-track thresholds and per-track class labels.
+including separate high/low/new-track thresholds and per-track class labels,
+except the lost-track buffer: 3 s of time instead of 30 frames, so it does not
+shrink or grow with the frame rate the pipeline happens to reach.
 """
 
 from dataclasses import dataclass
@@ -21,10 +23,11 @@ BYTETRACK_CFG = dict(
     track_high_thresh=0.25,  # first association uses score > this
     track_low_thresh=0.1,    # second association uses low < score < high
     new_track_thresh=0.25,   # unmatched detection must reach this to start a track
-    track_buffer=30,         # frames a lost track is kept (at 30 fps)
+    track_buffer_s=3.0,      # seconds a lost track is kept (time, not frames)
     match_thresh=0.8,        # max (1 - IoU) cost in the first association
     fuse_score=True,         # weight IoU by detection score in first association
-    frame_rate=30,
+    frame_rate=30,           # only used to turn track_buffer_s into frames
+                             # when update() gets no timestamps
 )
 
 
@@ -113,6 +116,7 @@ class STrack:
         self.frame_id = 0
         self.start_frame = 0
         self.tracklet_len = 0
+        self.last_time = None  # timestamp of the last matched detection
 
     @property
     def xyxy(self):
@@ -238,13 +242,14 @@ class BYTETracker:
     MAX_REMOVED = 1000  # bound memory of the removed-track list
 
     def __init__(self, track_high_thresh, track_low_thresh, new_track_thresh,
-                 track_buffer, match_thresh, fuse_score, frame_rate):
+                 track_buffer_s, match_thresh, fuse_score, frame_rate):
         self.high = track_high_thresh
         self.low = track_low_thresh
         self.new_thresh = new_track_thresh
         self.match_thresh = match_thresh
         self.fuse = fuse_score
-        self.max_time_lost = int(frame_rate / 30.0 * track_buffer)
+        self.track_buffer_s = track_buffer_s
+        self.max_frames_lost = round(frame_rate * track_buffer_s)  # fallback without timestamps
         self.kf = KalmanFilterXYAH()
         self.reset()
 
@@ -257,8 +262,12 @@ class BYTETracker:
         self._next_id += 1
         return self._next_id
 
-    def update(self, boxes, scores, classes):
-        """One frame of xyxy boxes, scores, class ids -> confirmed STracks."""
+    def update(self, boxes, scores, classes, now=None):
+        """One frame of xyxy boxes, scores, class ids -> confirmed STracks.
+
+        `now` (seconds) makes the lost-track buffer wall-clock time, so it does
+        not depend on how many frames per second the pipeline manages.
+        """
         self.frame_id += 1
         activated, refind, lost, removed = [], [], [], []
 
@@ -325,9 +334,16 @@ class BYTETracker:
             det.activate(self.kf, self.frame_id, self._new_id())
             activated.append(det)
 
+        for track in activated + refind:
+            track.last_time = now
+
         # Step 5: drop tracks lost for too long
         for track in self.lost_stracks:
-            if self.frame_id - track.frame_id > self.max_time_lost:
+            if now is not None and track.last_time is not None:
+                expired = now - track.last_time > self.track_buffer_s
+            else:
+                expired = self.frame_id - track.frame_id > self.max_frames_lost
+            if expired:
                 track.state = TrackState.Removed
                 removed.append(track)
 
@@ -349,12 +365,16 @@ class ByteTracker:
     def __init__(self, **overrides):
         self._tracker = BYTETracker(**{**BYTETRACK_CFG, **overrides})
 
-    def update(self, dets: Detections, frame=None):
-        """Feed one frame of detections; return confirmed, currently-tracked objects."""
+    def update(self, dets: Detections, frame=None, now=None):
+        """Feed one frame of detections; return confirmed, currently-tracked objects.
+
+        `now` (seconds, e.g. time.monotonic() or video time) times the lost-track
+        buffer; without it the buffer counts frames at BYTETRACK_CFG frame_rate.
+        """
         boxes = dets.boxes.astype(np.float64).reshape(-1, 4)
         scores = dets.scores.astype(np.float64).reshape(-1)
         classes = dets.class_ids.astype(int).reshape(-1)
-        stracks = self._tracker.update(boxes, scores, classes)
+        stracks = self._tracker.update(boxes, scores, classes, now)
 
         if frame is not None:
             h, w = frame.shape[:2]
