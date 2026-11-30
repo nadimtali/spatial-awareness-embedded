@@ -161,7 +161,7 @@ def main():
                 t0 = time.perf_counter()
                 tracks = trackers[i].update(dets, frame)
                 t1 = time.perf_counter()
-                detections = memory.update(tracks, now, camera=i)
+                detections = memory.update(tracks, now, camera=i, frame=frame)
                 t2 = time.perf_counter()
 
                 ms = {**detector.timings,

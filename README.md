@@ -14,7 +14,7 @@ camera -> detector.py -> tracker.py -> memory.py -> main.py (OpenCV window)
 |---------------|------|
 | `detector.py` | `Detector` interface: BGR frame -> `Detections` (xyxy boxes, scores, class ids, names). `UltralyticsDetector` runs ultralytics (dev only); `OnnxDetector` runs an ONNX export with onnxruntime; `DpuDetector` runs a Vitis AI `.xmodel` on the KV260 DPU. The last two share NumPy letterbox, decoding and NMS (`decode_predictions`). |
 | `tracker.py`  | `ByteTracker`: self-contained ByteTrack (Kalman filter + two-stage IoU matching with `lap`, after the MIT-licensed original), same settings as ultralytics' `bytetrack.yaml`. No ultralytics dependency. |
-| `memory.py`   | `ObjectMemory`: maps short-lived tracker IDs to stable object IDs, reconnecting within `MAX_DISTANCE` px and `MAX_GAP` s. |
+| `memory.py`   | `ObjectMemory`: maps short-lived tracker IDs to stable object IDs. Lost objects are reconnected by Hungarian matching on position plus an H-S colour histogram (within `MAX_DISTANCE` px, `MAX_GAP` s, `MAX_COST`); a new object needs `CONFIRM_FRAMES` (5) consecutive frames. |
 | `camera.py`   | `CameraThread`: one capture thread per source; live cameras keep only the newest frame, video files deliver every frame. |
 | `stream.py`   | `MjpegServer`: serves the annotated view as MJPEG over HTTP (standard library only). |
 | `main.py`     | Wires it together (one tracker per camera, one shared `ObjectMemory`) and draws boxes plus the object-memory panel. |
@@ -95,7 +95,9 @@ and is imported only when the DPU backend is used.
 python -m unittest discover -s tests -v
 ```
 
-Covers letterbox, NMS, `decode_predictions`, YOLOv8 head decoding and
+`test_memory.py` covers `ObjectMemory`: confirmation, colour histograms, and
+reconnection (including two same-label objects coming back swapped).
+`test_postprocess.py` covers letterbox, NMS, `decode_predictions`, YOLOv8 head decoding and
 `DpuDetector` with a fake VART runner; runs on the board venv (no torch). With
 torch, ultralytics and `yolov8n.pt` present it also checks the head decoding
 against the real YOLOv8n output.
