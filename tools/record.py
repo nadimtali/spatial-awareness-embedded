@@ -52,7 +52,20 @@ def main():
     args = parser.parse_args()
 
     out = args.out or os.path.join("clips", time.strftime("clip_%Y%m%d_%H%M%S.mp4"))
+    if os.path.splitext(out)[1].lower() != ".mp4":
+        raise SystemExit(f"--out must end in .mp4 (got {out!r})")
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    if os.path.exists(out):
+        raise SystemExit(f"{out} exists; pick another --out or move it away")
+    # Fail now, not after 60 s of recording into nothing
+    probe = cv2.VideoWriter(out, fourcc, 30.0, (640, 480))
+    ok = probe.isOpened()
+    probe.release()
+    if os.path.exists(out):
+        os.remove(out)
+    if not ok:
+        raise SystemExit(f"Cannot write video to {out}")
 
     print(f"Recording {args.seconds:.0f} s to {out}. Script:")
     for start, end, text in SCRIPT:
@@ -64,8 +77,8 @@ def main():
     cap = cv2.VideoCapture(args.camera)
     if not cap.isOpened():
         raise SystemExit(f"Could not open camera {args.camera}")
-    fourcc, w, h, cam_fps = configure_webcam(cap)  # same MJPEG 640x480 @ 30 as main.py
-    print(f"camera {args.camera}: {fourcc} {w}x{h} @ {cam_fps:g} fps")
+    cam_fourcc, w, h, cam_fps = configure_webcam(cap)  # same MJPEG 640x480 @ 30 as main.py
+    print(f"camera {args.camera}: {cam_fourcc} {w}x{h} @ {cam_fps:g} fps")
     show = not args.no_preview
 
     def preview(frame, text, step=""):
@@ -91,8 +104,9 @@ def main():
     fps_guess = n / max(time.monotonic() - t0, 1e-6) if n > 1 else 30.0
 
     h, w = frame.shape[:2]
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(out, fourcc, fps_guess, (w, h))
+    if not writer.isOpened():
+        raise SystemExit(f"Cannot write video to {out}")
     count = 0
     current = None
     start = time.monotonic()
@@ -123,6 +137,10 @@ def main():
         os.replace(out, tmp)
         src = cv2.VideoCapture(tmp)
         writer = cv2.VideoWriter(out, fourcc, fps, (w, h))
+        if not writer.isOpened():
+            os.replace(tmp, out)  # keep the recording, with the estimated rate
+            raise SystemExit(f"Could not rewrite {out} at {fps:.2f} fps; kept it at "
+                             f"{fps_guess:.2f} fps")
         while True:
             ok, frame = src.read()
             if not ok:
@@ -131,6 +149,9 @@ def main():
         writer.release()
         src.release()
         os.remove(tmp)
+    written = int(cv2.VideoCapture(out).get(cv2.CAP_PROP_FRAME_COUNT))
+    if written != count:
+        print(f"WARNING: {out} has {written} frames, {count} were captured")
     with open(out + ".script.json", "w") as f:
         json.dump({"seconds": round(duration, 2), "fps": round(fps, 3),
                    "script": [list(s) for s in SCRIPT]}, f, indent=1)
