@@ -14,6 +14,9 @@ this machine is. Reports:
                       diagonal): almost always the same physical object
                       re-identified. Fixed evaluator settings, independent of the
                       memory's own thresholds.
+  ID switches on track  the object ID shown on one tracker track changes (the
+                      same box on screen suddenly carries another ID), e.g. when
+                      a label flip makes the memory start or pick another object
   label flips         the label shown for an object changes between consecutive
                       frames it is shown (what the viewer sees), and raw tracker
                       label changes per tracker ID (detector flicker)
@@ -143,6 +146,15 @@ def analyse(frames, fps, shape, log, expect, change_gap, change_dist):
     for oid in objects:
         chains[root.get(oid, oid)].append(oid)
 
+    # ID shown on the same tracker track changes between frames where it is shown
+    track_switches = 0
+    last_shown = {}
+    for fr in frames:
+        for oid, (tid, _, _) in fr["shown"].items():
+            if tid in last_shown and last_shown[tid] != oid:
+                track_switches += 1
+            last_shown[tid] = oid
+
     raw_flips = 0
     last_label = {}
     for fr in frames:
@@ -168,6 +180,7 @@ def analyse(frames, fps, shape, log, expect, change_gap, change_dist):
         "expected_objects": expect,
         "excess_ids": (len(objects) - expect) if expect else None,
         "id_changes": len(changes),
+        "id_switches_on_track": track_switches,
         "id_change_events": changes,
         "id_chains": {str(k): v for k, v in chains.items()},
         "label_flips_shown": sum(o["label_flips"] for o in objects.values()),
@@ -250,6 +263,7 @@ def main():
     print(f"  objects created      {r['objects_created']}"
           + (f"  (expected {args.expect}, excess {r['excess_ids']})" if args.expect else ""))
     print(f"  ID changes           {r['id_changes']}")
+    print(f"  ID switches on track {r['id_switches_on_track']}")
     print(f"  label flips shown    {r['label_flips_shown']}  (tracker-level: {r['label_flips_tracker']})")
     print(f"  reconnections        {r['reconnections']}")
     print(f"  pipeline FPS         {timing['fps']}  (ms/frame: decode {timing['decode']}, "

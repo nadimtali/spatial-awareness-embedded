@@ -109,8 +109,8 @@ class TestConfirmation(unittest.TestCase):
     def test_one_frame_misclassification_creates_nothing(self):
         person = (track(1, 100), RED)
         self.clk.confirm([person])
-        # The same tracker ID is labelled "dog" for one frame, then person again
-        self.assertEqual(self.clk.step([(track(1, 100, label="dog"), RED)]), {})
+        # The same tracker ID is labelled "dog" for one frame: same object, label voted
+        self.assertEqual(self.clk.labels([(track(1, 100, label="dog"), RED)]), {1: (1, "person")})
         self.assertEqual(self.clk.step([person]), {1: 1})
         # A one-frame ghost elsewhere never becomes an object either
         self.clk.step([person, (track(7, 400, label="chair"), GREEN)])
@@ -325,11 +325,28 @@ class TestLabels(unittest.TestCase):
         self.assertEqual(self.clk.step([cup]), {})
         self.assertEqual(self.clk.confirm([cup]), {2: 2})
 
-    def test_unrelated_label_breaks_mapping(self):
-        """A phone track relabelled "person" (a hand) does not drag the phone object."""
+    def test_track_keeps_object_across_unrelated_labels(self):
+        """Seen on this clip: one tracker track on a white mouse, labelled mouse/toilet
+        alternately. It must stay one object, shown with the majority label."""
+        self.clk.confirm([self.phone(label="mouse")])
+        shown = [self.clk.labels([self.phone(label=lab)])[1]
+                 for lab in ["toilet", "mouse", "toilet", "toilet", "mouse", "toilet"]]
+        self.assertEqual({oid for oid, _ in shown}, {1})
+        self.assertEqual(shown[0][1], "mouse")
+        self.assertEqual(len(self.mem.objects), 1)
+
+    def test_reconnects_with_a_label_from_its_history(self):
+        """Lost as a "mouse" (majority), back as a "toilet": it was called that before."""
+        self.clk.confirm([self.phone(label="mouse")])
+        self.clk.step([self.phone(label="toilet")])
+        self.clk.step([], dt=20)
+        self.assertEqual(self.clk.labels([self.phone(tid=2, label="toilet", cx=210)]),
+                         {2: (1, "mouse")})
+
+    def test_no_reconnect_with_unseen_label(self):
         self.clk.confirm([self.phone()])
-        self.assertEqual(self.clk.step([self.phone(label="person")]), {})
-        self.assertEqual(self.mem.objects[1]["label"], "cell phone")
+        self.clk.step([])
+        self.assertEqual(self.clk.step([self.phone(tid=2, label="toilet", cx=210)]), {})
 
 
 def detections(boxes):

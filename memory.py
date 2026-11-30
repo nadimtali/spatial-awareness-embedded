@@ -4,10 +4,13 @@ ByteTrack IDs change when an object is lost for too long or re-detected. We
 keep our own object records and reconnect a new tracker ID to a recently lost
 object of a compatible label (within MAX_GAP seconds and MAX_DISTANCE).
 
-Labels: the detector's class flickers between look-alike classes (a phone is
-sometimes a "remote"). Each object keeps its last LABEL_HISTORY labels and
-shows the majority. Labels in one CONFUSION_GROUPS entry are compatible: a
-track keeps its object, and can reconnect to one, across such a flip.
+Labels: the detector's class flickers (a phone is sometimes a "remote", a
+white mouse often a "toilet"). Each object keeps its last LABEL_HISTORY labels
+and shows the majority. A tracker track keeps its object whatever label the
+detector gives it: ByteTrack's continuity is the evidence of identity, the
+label is only voted on. A new track can reconnect to a lost object if its
+label, or one in the same CONFUSION_GROUPS entry, is among the object's
+recent labels.
 
 Reconnection is a global assignment, not greedy nearest-position matching:
 every unmatched track is compared with every recently lost object of a
@@ -127,6 +130,12 @@ class ObjectMemory:
     def compatible(self, a, b):
         return self.group(a) == self.group(b)
 
+    def label_fits(self, label, obj):
+        """Can a track labelled `label` be this object? (any recent label, by group)"""
+        g = self.group(label)
+        return any(self.group(seen) == g for seen in obj["labels"]) or \
+            self.group(obj["label"]) == g
+
     def update(self, tracks, now, camera=0, frame=None):
         """Assign a stable object ID to every confirmed track from `camera`.
 
@@ -159,7 +168,7 @@ class ObjectMemory:
                 "hist": color_histogram(frame, t.box) if self.appearance else None,
             })
 
-        # First, preserve existing tracker mappings (label flips within a group are fine)
+        # First, preserve existing tracker mappings, whatever the label (it is voted on)
         used_ids = set()
         unmatched = []
 
@@ -167,9 +176,7 @@ class ObjectMemory:
             tid = (camera, det["track_id"])
             obj_id = self.tracker_to_object.get(tid)
 
-            if (obj_id in self.objects
-                    and self.compatible(self.objects[obj_id]["label"], det["label"])
-                    and obj_id not in used_ids):
+            if obj_id in self.objects and obj_id not in used_ids:
                 det["object_id"] = obj_id
                 used_ids.add(obj_id)
             else:
@@ -260,7 +267,7 @@ class ObjectMemory:
         for i, det in enumerate(dets):
             for j, obj_id in enumerate(lost):
                 obj = self.objects[obj_id]
-                if not self.compatible(obj["label"], det["label"]):
+                if not self.label_fits(det["label"], obj):
                     continue
                 dist = np.hypot(det["position"][0] - obj["position"][0],
                                 det["position"][1] - obj["position"][1])
